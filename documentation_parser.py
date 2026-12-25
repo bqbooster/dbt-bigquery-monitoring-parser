@@ -4,9 +4,29 @@ import sys
 from typing import List
 import yaml
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 from config import pages_to_process
 from sql_generator import generate_sql
+
+
+# Header cells of a schema table. The docs are not consistent: the first column is
+# "Column name" or "Column", the second one "Data type" or "Type". The header check
+# keeps scope tables ("View name | Resource scope") from being read as columns.
+_COLUMN_NAME_HEADERS = {"column name", "column", "name"}
+_DATA_TYPE_HEADERS = {"data type", "type"}
+
+_REQUEST_TIMEOUT_SECONDS = 30
+
+
+def fetch_html(url: str) -> str:
+    """Download a documentation page, raising on an HTTP error.
+
+    A missing page comes back as a 404 with a full HTML body, so without the status
+    check it would be parsed like a real one.
+    """
+    response = requests.get(url, timeout=_REQUEST_TIMEOUT_SECONDS)
+    response.raise_for_status()
+    return response.text
 
 
 def format_data_type(raw_type: str) -> str:
@@ -75,19 +95,36 @@ _REQUIRED_ACCESS_HEADINGS = {
 }
 
 
+def _text_before(element: Tag, stop: Tag) -> str:
+    """Return the text of element located before its descendant stop."""
+    text = ""
+    for node in element.descendants:
+        if node is stop:
+            break
+        # Exact type: comments are NavigableString subclasses that .text leaves out
+        if type(node) is NavigableString:
+            text += node
+    return text
+
+
 def parse_required_role(soup):
+    """Return the text of the required roles/permissions section, or None.
+
+    The docs leave some <p> tags open, so the element that ends the section can also
+    contain the next <h2>. Only its text before that heading belongs to the section.
+    """
     required_role = None
     for h2_tag in soup.find_all("h2"):
         if _heading_text(h2_tag).lower() in _REQUIRED_ACCESS_HEADINGS:
             required_role = ""
-            next_element = h2_tag.find_next_sibling()
-            while (
-                next_element
-                and next_element.name != "h2"
-                and not next_element.find("h2")
-            ):
-                required_role += next_element.text
-                next_element = next_element.find_next_sibling()
+            for element in h2_tag.find_next_siblings():
+                if element.name == "h2":
+                    break
+                next_heading = element.find("h2")
+                if next_heading:
+                    required_role += _text_before(element, next_heading)
+                    break
+                required_role += element.text
             break
     return required_role
 
@@ -214,6 +251,46 @@ def extract_partitioning_key(soup):
     return partitioning_key, clustering_columns
 
 
+def parse_columns(soup: BeautifulSoup, url: str) -> List[dict]:
+    """Extract the columns of the first schema table of the page.
+
+    Raise ValueError when there is no such table, when it has no rows, or when a row
+    is not a complete name/type/description triple. A page the parser can't read must
+    stop the generation instead of producing an empty or wrong model.
+    """
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        header_cells = rows[0].find_all(["th", "td"]) if rows else []
+        titles = [_heading_text(cell).lower() for cell in header_cells]
+        if (
+            len(titles) >= 3
+            and titles[0] in _COLUMN_NAME_HEADERS
+            and titles[1] in _DATA_TYPE_HEADERS
+        ):
+            break
+    else:
+        raise ValueError(f"Could not find the schema table for url {url}")
+
+    columns = []
+    for row in rows[1:]:
+        cells = [cell.text.strip() for cell in row.find_all("td")]
+        if len(cells) < 3 or not cells[0] or not cells[1]:
+            raise ValueError(
+                f"Unexpected row {cells} in the schema table for url {url}"
+            )
+        columns.append(
+            {
+                "name": cells[0].replace("\n", "").replace("_<wbr>", "_"),
+                "type": format_data_type(cells[1]),
+                "description": cells[2],
+            }
+        )
+
+    if not columns:
+        raise ValueError(f"The schema table is empty for url {url}")
+    return columns
+
+
 def update_column_list(
     input_columns: List[dict],
     exclude_columns: List[str],
@@ -279,7 +356,7 @@ def update_column_list(
     for struct_column_name in struct_column_names:
         struct_column_description = ""
         for struct_column in struct_columns:
-            if struct_column["name"].startswith(struct_column_name):
+            if struct_column["name"].startswith(f"{struct_column_name}."):
                 struct_column_description += (
                     struct_column["name"] + " : " + struct_column["description"] + "\n"
                 )
@@ -326,8 +403,7 @@ def generate_files(
     type_overrides: dict = None,
 ):
     # Fetch the HTML content from the URL
-    response = requests.get(url)
-    html_content = response.text
+    html_content = fetch_html(url)
 
     # Parse the HTML content using BeautifulSoup
     soup = BeautifulSoup(html_content, "html.parser")
@@ -346,8 +422,7 @@ def generate_files(
         table_name = parse_table_name(soup)
 
     if not table_name:
-        print(f"Error: Could not find the table name for url {url}.")
-        return
+        raise ValueError(f"Could not find the table name for url {url}")
 
     print(f"Table Name: {table_name}")
 
@@ -357,19 +432,8 @@ def generate_files(
     has_project_id_scope = parse_has_project_id_scope(soup)
     partitioning_key, clustering_columns = extract_partitioning_key(soup)
 
-    # Extract the table with column information
-    table = soup.find("table", {"class": None})
-
-    # Extract the column information from the table
-    columns = []
-    for row in table.find_all("tr")[1:]:
-        cols = row.find_all("td")
-        column_info = {
-            "name": cols[0].text.strip().replace("\n", "").replace("_<wbr>", "_"),
-            "type": format_data_type(cols[1].text.strip()),
-            "description": cols[2].text.strip(),
-        }
-        columns.append(column_info)
+    # Extract the column information from the schema table
+    columns = parse_columns(soup, url)
 
     # Update the column list
     columns = update_column_list(
@@ -478,22 +542,39 @@ def generate_yml(model_name: str, columns: List[dict]) -> str:
     return yaml.dump(yaml_data, sort_keys=False, default_flow_style=False, indent=2)
 
 
-def generate_all():
+def generate_all() -> None:
+    """Generate every configured model.
+
+    A page that can't be read doesn't stop the others and leaves its existing files
+    untouched. All failures are raised together at the end, so the command exits with
+    an error.
+    """
+    failures = []
     for filename, target in pages_to_process.items():
-        generate_files(
-            filename,
-            target["dir"],
-            target["url"],
-            target.get("exclude_columns"),
-            target.get("experimental_columns"),
-            target.get("override_table_name"),
-            target.get("type"),
-            target.get("materialization"),
-            target.get("enabled"),
-            target.get("tags"),
-            target.get("field_mappings"),
-            target.get("experimental_variable_overrides"),
-            target.get("type_overrides"),
+        try:
+            generate_files(
+                filename,
+                target["dir"],
+                target["url"],
+                target.get("exclude_columns"),
+                target.get("experimental_columns"),
+                target.get("override_table_name"),
+                target.get("type"),
+                target.get("materialization"),
+                target.get("enabled"),
+                target.get("tags"),
+                target.get("field_mappings"),
+                target.get("experimental_variable_overrides"),
+                target.get("type_overrides"),
+            )
+        except (requests.RequestException, ValueError) as error:
+            print(f"Error: {filename}: {error}")
+            failures.append(f"{filename}: {error}")
+
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)} of {len(pages_to_process)} models could not be generated:\n"
+            + "\n".join(failures)
         )
 
 
@@ -516,7 +597,9 @@ def generate_for_key(key: str):
             target.get("type_overrides"),
         )
     else:
-        print(f"Error: Could not find key {key} in the pages_to_process dictionary.")
+        raise ValueError(
+            f"Could not find key {key} in the pages_to_process dictionary."
+        )
 
 
 if __name__ == "__main__":

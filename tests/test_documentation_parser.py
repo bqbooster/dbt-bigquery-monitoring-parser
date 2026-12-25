@@ -14,7 +14,9 @@ from documentation_parser import (
     parse_table_name,
     update_column_list,
     extract_partitioning_key,
+    fetch_html,
     generate_yml,
+    parse_columns,
 )
 from sql_generator import (
     build_columns_str,
@@ -85,6 +87,149 @@ def test_parse_required_role_accepts_plural_and_singular_headings():
     soup = BeautifulSoup(html_content, "html.parser")
     result = parse_required_role(soup)
     assert result.strip() == "bigquery.reservations.list on the project."
+
+
+def test_parse_required_role_keeps_text_before_a_nested_next_heading():
+    # From information-schema-jobs-by-folder: the last <p> of the section is never
+    # closed, so it also contains the next heading. The exact permission comes right
+    # before that heading and used to be dropped with it.
+    html_content = """
+    <h2 id="required_role" data-text="Required role">Required role</h2>
+    <p>Ask your administrator to grant you the
+    <a href="/iam/docs/roles-permissions/bigquery#bigquery.resourceViewer">BigQuery Resource Viewer</a>
+    (<code>roles/bigquery.resourceViewer</code>) IAM role on your parent folder.
+    </p>
+    <p>
+      This predefined role contains the
+      <code>bigquery.jobs.listAll</code><!-- generated --> permission,
+      which is required to query the view.
+      <h2 id="schema" data-text="Schema">Schema</h2>
+      The underlying data is partitioned by the <code>creation_time</code> column.
+    """
+    result = parse_required_role(BeautifulSoup(html_content, "html.parser"))
+    assert "roles/bigquery.resourceViewer" in result
+    assert "bigquery.jobs.listAll" in result
+    assert "which is required to query the view." in result
+    assert "generated" not in result
+    assert "Schema" not in result
+    assert "partitioned" not in result
+
+
+SCOPE_TABLE = """
+<table>
+  <tr><th>View name</th><th>Resource scope</th><th>Region scope</th></tr>
+  <tr><td><code>INFORMATION_SCHEMA.SCHEMATA</code></td><td>Project level</td><td>REGION</td></tr>
+</table>
+"""
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<th>Column name</th><th>Data type</th><th>Value</th>",
+        "<th>Column Name</th><th>Data Type</th><th>Description</th>",
+        "<th>Column</th><th>Type</th><th>Meaning</th>",
+    ],
+)
+def test_parse_columns_reads_the_schema_table(header):
+    html_content = f"""
+    {SCOPE_TABLE}
+    <table>
+      <thead><tr>{header}</tr></thead>
+      <tbody>
+        <tr>
+          <td><code>folder_<wbr>numbers</code></td>
+          <td><code>REPEATED INTEGER</code></td>
+          <td>Number IDs of folders.</td>
+        </tr>
+      </tbody>
+    </table>
+    """
+    soup = BeautifulSoup(html_content, "html.parser")
+    assert parse_columns(soup, "https://example.com") == [
+        {
+            "name": "folder_numbers",
+            "type": "ARRAY<INTEGER>",
+            "description": "Number IDs of folders.",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "html_content, message",
+    [
+        ("<h1>404 Not Found</h1>", "Could not find the schema table"),
+        (SCOPE_TABLE, "Could not find the schema table"),
+        (
+            "<table><tr><th>Column name</th><th>Data type</th><th>Value</th></tr></table>",
+            "schema table is empty",
+        ),
+        (
+            "<table><tr><th>Column name</th><th>Data type</th><th>Value</th></tr>"
+            "<tr><td>catalog_name</td><td>STRING</td></tr></table>",
+            "Unexpected row",
+        ),
+    ],
+)
+def test_parse_columns_raises_when_the_schema_cannot_be_read(html_content, message):
+    soup = BeautifulSoup(html_content, "html.parser")
+    with pytest.raises(ValueError, match=message):
+        parse_columns(soup, "https://example.com")
+
+
+def test_fetch_html_raises_on_http_error(monkeypatch):
+    # The docs answer a missing page with a 404 and a complete HTML body
+    response = documentation_parser.requests.Response()
+    response.status_code = 404
+    response._content = b"<html><body><h1>Page not found</h1></body></html>"
+    monkeypatch.setattr(
+        documentation_parser.requests, "get", lambda _url, timeout: response
+    )
+    with pytest.raises(documentation_parser.requests.HTTPError):
+        fetch_html("https://example.com")
+
+
+def test_generate_all_reports_every_failure_after_the_last_page(monkeypatch):
+    generated = []
+
+    def fake_generate_files(filename, *_args):
+        if filename.startswith("broken"):
+            raise ValueError("no schema table")
+        generated.append(filename)
+
+    page = {"dir": "tables", "url": "https://example.com"}
+    monkeypatch.setattr(
+        documentation_parser,
+        "pages_to_process",
+        {"broken_1": page, "tables": page, "broken_2": page, "columns": page},
+    )
+    monkeypatch.setattr(documentation_parser, "generate_files", fake_generate_files)
+
+    with pytest.raises(RuntimeError, match="2 of 4 models") as error:
+        documentation_parser.generate_all()
+
+    assert generated == ["tables", "columns"]
+    assert "broken_1: no schema table" in str(error.value)
+    assert "broken_2: no schema table" in str(error.value)
+
+
+def test_generate_for_key_raises_on_unknown_key():
+    with pytest.raises(ValueError, match="not_a_view"):
+        documentation_parser.generate_for_key("not_a_view")
+
+
+def test_generate_files_writes_nothing_when_the_page_has_no_view_name(
+    monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        documentation_parser, "fetch_html", lambda _url: "<h1>Overview</h1>"
+    )
+    with pytest.raises(ValueError, match="Could not find the table name"):
+        documentation_parser.generate_files(
+            "broken", "tables", "https://example.com", None, None, None, None
+        )
+    assert not (tmp_path / "output").exists()
 
 
 def test_parse_table_name():
@@ -362,6 +507,52 @@ def test_organization_configuration_views_are_disabled_with_org_tag():
         assert page["tags"] == [
             "dbt-bigquery-monitoring-information-schema-by-organization"
         ]
+
+
+def test_views_that_can_fail_a_default_run_are_disabled():
+    # Preview views, and views that need more roles than the package asks for
+    for key in (
+        "ai_indexes",
+        "ai_index_columns",
+        "failover_history",
+        "row_access_policies",
+        "search_index_storage_usage_timeline_by_folder",
+    ):
+        assert pages_to_process[key]["enabled"] is False
+    for key in ("ai_indexes", "ai_index_columns"):
+        assert pages_to_process[key]["type"] == "dataset"
+
+
+def test_project_configuration_views_use_the_configuration_materialization():
+    for key in (
+        "effective_project_options",
+        "project_options",
+        "project_options_changes",
+    ):
+        sql = generate_sql(
+            "https://example.com",
+            [{"name": "option_name", "data_type": "STRING"}],
+            "PROJECT_OPTIONS",
+            "",
+            "table",
+            True,
+            materialization=pages_to_process[key]["materialization"],
+        )
+        assert sql.startswith(
+            "{{ config(materialized=dbt_bigquery_monitoring_configuration_materialization()) }}\n"
+        )
+
+
+def test_update_column_list_keeps_structs_with_a_common_prefix_apart():
+    columns = [
+        {"name": "query_info.hash", "type": "STRING", "description": "Hash"},
+        {"name": "query_info_v2.hash", "type": "STRING", "description": "New hash"},
+    ]
+    result = update_column_list(columns, [])
+    assert [(column["name"], column["description"]) for column in result] == [
+        ("query_info", "query_info.hash : Hash"),
+        ("query_info_v2", "query_info_v2.hash : New hash"),
+    ]
 
 
 def test_configured_views_include_property_graphs_and_failover_history():
@@ -1646,7 +1837,10 @@ def test_generate_files_passes_experimental_to_generate_sql(
         def __init__(self, text):
             self.text = text
 
-    def fake_get(_url):
+        def raise_for_status(self):
+            pass
+
+    def fake_get(_url, timeout):
         return MockResponse(
             """
 <html><body>
