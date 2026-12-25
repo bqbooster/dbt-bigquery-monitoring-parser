@@ -6,6 +6,28 @@ pages_to_process = {
         "exclude_columns": ["privlege_type"],
         "materialization": "ephemeral",
     },
+    # needs roles that the package doesn't ask for (data owner, admin or security admin)
+    "row_access_policies": {
+        "dir": "access_control",
+        "url": "https://cloud.google.com/bigquery/docs/information-schema-row-access-policies",
+        "enabled": False,
+    },
+    # AI indexes (preview, dataset qualifier only)
+    "ai_indexes": {
+        "type": "dataset",
+        "enabled": False,
+        "dir": "ai_indexes",
+        "url": "https://cloud.google.com/bigquery/docs/information-schema-ai-indexes",
+        "type_overrides": {
+            "index_status": "STRUCT<index_state STRING, message STRING>"
+        },
+    },
+    "ai_index_columns": {
+        "type": "dataset",
+        "enabled": False,
+        "dir": "ai_indexes",
+        "url": "https://cloud.google.com/bigquery/docs/information-schema-ai-index-columns",
+    },
     # BI Engine
     "bi_capacities": {
         "dir": "bi_engine",
@@ -19,6 +41,7 @@ pages_to_process = {
     "effective_project_options": {
         "dir": "configuration",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-effective-project-options",
+        "materialization": "dbt_bigquery_monitoring_configuration_materialization()",
     },
     "organization_options": {
         "dir": "configuration",
@@ -35,10 +58,12 @@ pages_to_process = {
     "project_options": {
         "dir": "configuration",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-project-options",
+        "materialization": "dbt_bigquery_monitoring_configuration_materialization()",
     },
     "project_options_changes": {
         "dir": "configuration",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-project-options-changes",
+        "materialization": "dbt_bigquery_monitoring_configuration_materialization()",
     },
     # datasets
     "schemata_options": {
@@ -288,7 +313,9 @@ pages_to_process = {
         "dir": "reservations",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-capacity-commitment-changes",
     },
+    # preview, not available in every region
     "failover_history": {
+        "enabled": False,
         "dir": "reservations",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-failover-history",
     },
@@ -365,15 +392,23 @@ pages_to_process = {
         "dir": "search_indexes",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-indexes-by-organization",
     },
+    # preview
+    "search_index_storage_usage_timeline_by_folder": {
+        "tags": ["dbt-bigquery-monitoring-information-schema-by-folder"],
+        "enabled": False,
+        "dir": "search_indexes",
+        "url": "https://cloud.google.com/bigquery/docs/information-schema-search-index-storage-usage-by-folder",
+    },
     # sessions
     "sessions_by_project": {
         "dir": "sessions",
+        "experimental_columns": ["principal_subject"],
         "url": "https://cloud.google.com/bigquery/docs/information-schema-sessions-by-project",
     },
     "sessions_by_user": {
         "dir": "sessions",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-sessions-by-user",
-        "exclude_columns": ["principal_subject"],
+        "experimental_columns": ["principal_subject"],
     },
     # streaming
     "streaming_timeline": {

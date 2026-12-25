@@ -119,6 +119,18 @@ def build_columns_with_empty_values(columns: List[dict]) -> str:
     return " ".join(empty_columns)
 
 
+def _materialized_config(materialization: str | None) -> str:
+    """Return the opening of the config() block for a materialization.
+
+    A name such as "ephemeral" is quoted. A value ending with "()" is a macro of the
+    package that picks the materialization, so it is called as is.
+    """
+    value = materialization or "dbt_bigquery_monitoring_materialization()"
+    if not value.endswith("()"):
+        value = f"'{value}'"
+    return f"{{{{ config(materialized={value}"
+
+
 def generate_sql_for_dataset(
     url: str,
     columns: List[dict],
@@ -166,12 +178,7 @@ base""")
     # Add config block if we have project scoping, custom materialization, enabled, or tags
     if has_project_id_scope or materialization or enabled is not None or tags:
         # Use custom materialization if provided, otherwise use default for project-scoped tables
-        if materialization:
-            config_block = f"{{{{ config(materialized='{materialization}'"
-        else:
-            config_block = (
-                "{{ config(materialized=dbt_bigquery_monitoring_materialization()"
-            )
+        config_block = _materialized_config(materialization)
 
         # Add enabled parameter
         if enabled is not None:
@@ -216,12 +223,7 @@ FROM `region-{{{{ dbt_bigquery_monitoring_variable_bq_region() }}}}`.`INFORMATIO
 
     # Always set materialization. Without config(), dbt materializes a view, which
     # fails when the package runs these models in project mode.
-    if materialization:
-        config_block = f"{{{{ config(materialized='{materialization}'"
-    else:
-        config_block = (
-            "{{ config(materialized=dbt_bigquery_monitoring_materialization()"
-        )
+    config_block = _materialized_config(materialization)
 
     if enabled is not None:
         config_block += f", enabled={'true' if enabled else 'false'}"
