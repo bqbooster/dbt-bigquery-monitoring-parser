@@ -1,3 +1,6 @@
+# Generates the model without materialized=, so that dbt picks its default (a view)
+DBT_DEFAULT_MATERIALIZATION = "dbt_default"
+
 pages_to_process = {
     # Access Control
     "object_privileges": {
@@ -43,17 +46,17 @@ pages_to_process = {
         "url": "https://cloud.google.com/bigquery/docs/information-schema-effective-project-options",
         "materialization": "dbt_bigquery_monitoring_configuration_materialization()",
     },
+    # Organization views are not project-scoped: the package's project mode must not
+    # rewrite them to `project.region-*.INFORMATION_SCHEMA`.
     "organization_options": {
         "dir": "configuration",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-organization-options",
-        "enabled": False,
-        "tags": ["dbt-bigquery-monitoring-information-schema-by-organization"],
+        "materialization": DBT_DEFAULT_MATERIALIZATION,
     },
     "organization_options_changes": {
         "dir": "configuration",
         "url": "https://cloud.google.com/bigquery/docs/information-schema-organization-options-changes",
-        "enabled": False,
-        "tags": ["dbt-bigquery-monitoring-information-schema-by-organization"],
+        "materialization": DBT_DEFAULT_MATERIALIZATION,
     },
     "project_options": {
         "dir": "configuration",
