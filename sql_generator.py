@@ -1,6 +1,8 @@
 import textwrap
 from typing import List
 
+from config import DBT_DEFAULT_MATERIALIZATION
+
 
 def build_columns_str(columns: List[dict]) -> str:
     column_names = []
@@ -119,16 +121,34 @@ def build_columns_with_empty_values(columns: List[dict]) -> str:
     return " ".join(empty_columns)
 
 
-def _materialized_config(materialization: str | None) -> str:
-    """Return the opening of the config() block for a materialization.
+def _config_block(
+    materialization: str | None,
+    enabled: bool | None,
+    tags: List[str] | None,
+    partitioning_key: str | None,
+) -> str:
+    """Return the config() block of a model, or "" when it has nothing to set.
 
-    A name such as "ephemeral" is quoted. A value ending with "()" is a macro of the
-    package that picks the materialization, so it is called as is.
+    A materialization name such as "ephemeral" is quoted. A value ending with "()" is a
+    macro of the package that picks the materialization, so it is called as is.
+    DBT_DEFAULT_MATERIALIZATION leaves the choice to dbt.
     """
-    value = materialization or "dbt_bigquery_monitoring_materialization()"
-    if not value.endswith("()"):
-        value = f"'{value}'"
-    return f"{{{{ config(materialized={value}"
+    args = []
+    if materialization != DBT_DEFAULT_MATERIALIZATION:
+        value = materialization or "dbt_bigquery_monitoring_materialization()"
+        if not value.endswith("()"):
+            value = f"'{value}'"
+        args.append(f"materialized={value}")
+    if enabled is not None:
+        args.append(f"enabled={'true' if enabled else 'false'}")
+    if tags:
+        args.append('tags=["' + '", "'.join(tags) + '"]')
+    if partitioning_key:
+        args.append(
+            f"partition_by={{'field': '{partitioning_key}', 'data_type': 'timestamp', 'granularity': 'hour'}}"
+        )
+        args.append("partition_expiration_days=180")
+    return f"{{{{ config({', '.join(args)}) }}}}" if args else ""
 
 
 def generate_sql_for_dataset(
@@ -178,24 +198,9 @@ base""")
     # Add config block if we have project scoping, custom materialization, enabled, or tags
     if has_project_id_scope or materialization or enabled is not None or tags:
         # Use custom materialization if provided, otherwise use default for project-scoped tables
-        config_block = _materialized_config(materialization)
-
-        # Add enabled parameter
-        if enabled is not None:
-            config_block += f", enabled={'true' if enabled else 'false'}"
-
-        # Add tags parameter
-        if tags:
-            tags_str = '["' + '", "'.join(tags) + '"]'
-            config_block += f", tags={tags_str}"
-
-        # Add partitioning configuration
-        if partitioning_key:
-            config_block += f", partition_by={{'field': '{partitioning_key}', 'data_type': 'timestamp', 'granularity': 'hour'}}, partition_expiration_days=180"
-        config_block += ") }}"
-
-        sql = f"""{config_block}
-{sql}"""
+        config_block = _config_block(materialization, enabled, tags, partitioning_key)
+        if config_block:
+            sql = f"{config_block}\n{sql}"
 
     return sql
 
@@ -221,23 +226,10 @@ SELECT
 {columns_str}
 FROM `region-{{{{ dbt_bigquery_monitoring_variable_bq_region() }}}}`.`INFORMATION_SCHEMA`.`{table_name}`""")
 
-    # Always set materialization. Without config(), dbt materializes a view, which
-    # fails when the package runs these models in project mode.
-    config_block = _materialized_config(materialization)
-
-    if enabled is not None:
-        config_block += f", enabled={'true' if enabled else 'false'}"
-
-    if tags:
-        tags_str = '["' + '", "'.join(tags) + '"]'
-        config_block += f", tags={tags_str}"
-
-    if partitioning_key:
-        config_block += f", partition_by={{'field': '{partitioning_key}', 'data_type': 'timestamp', 'granularity': 'hour'}}, partition_expiration_days=180"
-    config_block += ") }}"
-
-    return f"""{config_block}
-{query}"""
+    # Set the materialization by default. Without config(), dbt materializes a view,
+    # which fails when the package runs these models in project mode.
+    config_block = _config_block(materialization, enabled, tags, partitioning_key)
+    return f"{config_block}\n{query}" if config_block else query
 
 
 def generate_sql(

@@ -24,7 +24,7 @@ from sql_generator import (
     generate_sql,
     sql_type_for_null_cast,
 )
-from config import pages_to_process
+from config import DBT_DEFAULT_MATERIALIZATION, pages_to_process
 
 # Get the root directory (parent of tests)
 ROOT_DIR = Path(__file__).parent.parent
@@ -499,14 +499,39 @@ def test_build_columns_with_empty_values_casts_bare_struct_as_empty_struct():
     ) in result
 
 
-def test_organization_configuration_views_are_disabled_with_org_tag():
+def test_organization_configuration_views_are_enabled_without_config() -> None:
     for key in ("organization_options", "organization_options_changes"):
         page = pages_to_process[key]
         assert page["dir"] == "configuration"
-        assert page["enabled"] is False
-        assert page["tags"] == [
-            "dbt-bigquery-monitoring-information-schema-by-organization"
-        ]
+        sql = generate_sql(
+            page["url"],
+            [{"name": "option_name", "data_type": "STRING"}],
+            key.upper(),
+            "",
+            "table",
+            False,
+            materialization=page.get("materialization"),
+            enabled=page.get("enabled"),
+            tags=page.get("tags"),
+        )
+        assert "config(" not in sql
+        assert sql.startswith("{# More details about base table in ")
+
+
+@pytest.mark.parametrize("table_type", ["table", "dataset"])
+def test_dbt_default_materialization_keeps_the_other_configs(table_type: str) -> None:
+    sql = generate_sql(
+        "https://example.com",
+        [{"name": "option_name", "data_type": "STRING"}],
+        "SOME_VIEW",
+        "",
+        table_type,
+        False,
+        materialization=DBT_DEFAULT_MATERIALIZATION,
+        enabled=False,
+        tags=["some-tag"],
+    )
+    assert sql.startswith('{{ config(enabled=false, tags=["some-tag"]) }}\n')
 
 
 def test_views_that_can_fail_a_default_run_are_disabled():
