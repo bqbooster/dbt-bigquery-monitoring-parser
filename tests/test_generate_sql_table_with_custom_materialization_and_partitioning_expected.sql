@@ -5,4 +5,4 @@ SELECT
 field1,
 field2,
 field3
-FROM `region-{{ dbt_bigquery_monitoring_variable_bq_region() }}`.`INFORMATION_SCHEMA`.`jobs`
+FROM {{ information_schema_region_reference() }}.`INFORMATION_SCHEMA`.`jobs`
