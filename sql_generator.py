@@ -219,12 +219,14 @@ def generate_sql_for_table(
     # Prepare the column names as a comma-separated string
     columns_str = build_columns_str(columns)
 
-    # Build the base query
+    # Build the base query. information_schema_region_reference() is a macro of the
+    # package: it adds the execution project to the region, which BigQuery requires to
+    # create a view when the execution project differs from the storage project.
     query = textwrap.dedent(f"""{{# More details about base table in {url} -#}}
 {required_role_str}
 SELECT
 {columns_str}
-FROM `region-{{{{ dbt_bigquery_monitoring_variable_bq_region() }}}}`.`INFORMATION_SCHEMA`.`{table_name}`""")
+FROM {{{{ information_schema_region_reference() }}}}.`INFORMATION_SCHEMA`.`{table_name}`""")
 
     # Set the materialization by default. Without config(), dbt materializes a view,
     # which fails when the package runs these models in project mode.
